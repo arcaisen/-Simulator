@@ -1,82 +1,131 @@
 import os
+import tempfile
 from dotenv import load_dotenv
 from openai import OpenAI
 
-# Cargar variables del archivo .env
+# Load environment variables from .env
 load_dotenv()
 
+_LOCAL_STT_MODEL = None
 
-def _obtener_cliente():
+
+def _get_client() -> OpenAI:
     api_key = os.getenv("AI_API_KEY")
     base_url = os.getenv("AI_BASE_URL", "https://api.deepseek.com")
 
-    if not api_key or api_key == "tu_api_key_real_aqui":
-        raise ValueError("No se encontró una AI_API_KEY válida en el archivo .env.")
+    if not api_key or api_key == "your_real_api_key_here":
+        raise ValueError("No valid AI_API_KEY found in the .env file.")
 
     return OpenAI(api_key=api_key, base_url=base_url)
 
 
-def generar_repregunta(historial: list, escenario: str = "Entrevista para club universitario") -> tuple[bool, str]:
+def _get_local_whisper():
+    global _LOCAL_STT_MODEL
+    if _LOCAL_STT_MODEL is None:
+        from faster_whisper import WhisperModel
+
+        # "tiny" (~75 MB) is fast; change to "base" (~150 MB) for higher accuracy
+        _LOCAL_STT_MODEL = WhisperModel("tiny", device="cpu", compute_type="int8")
+    return _LOCAL_STT_MODEL
+
+
+def generate_followup(history: list, context: str = "University Technology Club") -> tuple[bool, str]:
     """
-    Recibe el historial de mensajes [{"role": "user"/"assistant", "content": "..."}]
-    y devuelve (True, pregunta_o_repregunta) o (False, mensaje_de_error).
+    Takes the message history [{"role": "user"/"assistant", "content": "..."}]
+    and returns (True, followup_question) or (False, error_message).
     """
-    modelo = os.getenv("AI_MODEL", "deepseek-chat")
+    model = os.getenv("AI_MODEL", "deepseek-chat")
 
     system_prompt = (
-        f"Eres un entrevistador real realizando una entrevista para el siguiente escenario: {escenario}. "
-        "Tu tarea es escuchar lo que responde el candidato y hacer UNA sola pregunta o repregunta "
-        "conectada directamente con detalles específicos que acaba de mencionar. "
-        "No des evaluaciones ni sermones todavía; mantén un tono natural, profesional y breve."
+        f"You are a realistic interviewer conducting a practice interview with this configuration:\n{context}\n\n"
+        "Rules:\n"
+        "1. Strictly respond in the Language specified in the configuration above.\n"
+        "2. Read the candidate's latest answer and ask ONE follow-up question directly connected to specific details they just mentioned (avoid a fixed checklist).\n"
+        "3. If the candidate goes completely off-topic, politely point it out and redirect them back to the interview question.\n"
+        "4. Do NOT evaluate or lecture yet; keep your tone natural, professional, and concise."
     )
 
-    mensajes = [{"role": "system", "content": system_prompt}] + historial
+    messages = [{"role": "system", "content": system_prompt}] + history
 
     try:
-        cliente = _obtener_cliente()
-        respuesta = cliente.chat.completions.create(
-            model=modelo,
-            messages=mensajes,
+        client = _get_client()
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
             temperature=0.7,
         )
-        texto = respuesta.choices[0].message.content.strip()
-        return True, texto
+        text = response.choices[0].message.content.strip()
+        return True, text
     except Exception as e:
-        return False, f"Error al conectar con la IA: {e}"
+        return False, f"AI connection error: {e}"
 
 
-def evaluar_respuesta(pregunta: str, respuesta_usuario: str, escenario: str = "Entrevista para club universitario") -> tuple[bool, str]:
+def evaluate_answer(question: str, user_answer: str, context: str = "University Technology Club") -> tuple[bool, str]:
     """
-    Evalúa una respuesta concreta del usuario revisando los 3 criterios del proyecto
-    y citando fragmentos reales de lo que escribió.
+    Evaluates a specific candidate answer across 3 criteria, quoting real fragments
+    and distinguishing stated facts from unverified claims.
     """
-    modelo = os.getenv("AI_MODEL", "deepseek-chat")
+    model = os.getenv("AI_MODEL", "deepseek-chat")
 
     system_prompt = (
-        f"Eres un entrenador de comunicación evaluando una respuesta para: {escenario}. "
-        "Analiza la respuesta del candidato evaluando exactamente estos 3 puntos:\n"
-        "1. Si respondió al tema.\n"
-        "2. Si dio razones o hechos suficientes.\n"
-        "3. Si se expresó con claridad.\n"
-        "Regla obligatoria: Cita fragmentos textuales reales de la respuesta del candidato y da 2 consejos prácticos concretos."
+        f"You are an interview and communication coach evaluating an answer with this configuration:\n{context}\n\n"
+        "Rules:\n"
+        "1. Strictly respond in the Language specified in the configuration above.\n"
+        "2. Evaluate these 3 exact criteria:\n"
+        "   - Relevance: Did they stay on topic and directly answer the question?\n"
+        "   - Evidence & Facts: Did they give concrete facts/examples? Clearly distinguish stated facts from vague claims.\n"
+        "   - Clarity: Was the response well-organized and easy to follow?\n"
+        "3. Mandatory: Quote exact fragments from the candidate's answer as evidence (no empty praise or unexplained scores), and give 2 actionable improvement tips."
     )
 
-    contenido_usuario = (
-        f"Pregunta realizada:\n{pregunta}\n\n"
-        f"Respuesta del candidato:\n{respuesta_usuario}"
+    user_content = (
+        f"Interview Question:\n{question}\n\n"
+        f"Candidate's Answer:\n{user_answer}"
     )
 
     try:
-        cliente = _obtener_cliente()
-        respuesta = cliente.chat.completions.create(
-            model=modelo,
+        client = _get_client()
+        response = client.chat.completions.create(
+            model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": contenido_usuario},
+                {"role": "user", "content": user_content},
             ],
             temperature=0.4,
         )
-        texto = respuesta.choices[0].message.content.strip()
-        return True, texto
+        text = response.choices[0].message.content.strip()
+        return True, text
     except Exception as e:
-        return False, f"Error al evaluar con la IA: {e}"
+        return False, f"AI evaluation error: {e}"
+
+
+def transcribe_audio(audio_bytes: bytes, language: str = "English") -> tuple[bool, str]:
+    """
+    Transcribes recorded WAV audio locally using faster-whisper.
+    Returns (True, transcript) or (False, error_message).
+    """
+    lang_code = "zh" if language.startswith("中文") else "en"
+    temp_path = None
+
+    try:
+        model = _get_local_whisper()
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(audio_bytes)
+            temp_path = tmp.name
+
+        segments, _ = model.transcribe(temp_path, language=lang_code)
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+
+        if not text:
+            return False, "No speech detected in the recording. Please try speaking again or type your answer."
+        return True, text
+    except ImportError:
+        return False, "Missing dependency: run 'pip install faster-whisper' to enable voice transcription."
+    except Exception as e:
+        return False, (
+            f"Voice transcription failed ({e}). "
+            "Your audio playback is still saved above—you can type your answer below without losing progress."
+        )
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
